@@ -1,184 +1,225 @@
+# Multi-View LeWorldModel
 
-# LeWorldModel
-### Stable End-to-End Joint-Embedding Predictive Architecture from Pixels
+This repository extends [LeWorldModel (LeWM)](https://github.com/lucas-maes/le-wm)
+by Maes, Le Lidec, Scieur, LeCun and Balestriero from a single fixed camera to
+**multi-view camera setups**. LeWM is a JEPA world model trained end-to-end from
+pixels with only two losses: next-embedding prediction and the SIGReg Gaussian
+latent regulariser. It is used for planning with CEM-based MPC.
 
-[Lucas Maes*](https://x.com/lucasmaes_), [Quentin Le Lidec*](https://quentinll.github.io/), [Damien Scieur](https://scholar.google.com/citations?user=hNscQzgAAAAJ&hl=fr), [Yann LeCun](https://yann.lecun.com/) and [Randall Balestriero](https://randallbalestriero.github.io/)
+The change is controlled: only the **encoder** changes. It takes `V` synchronised
+camera views and produces one latent per timestep. The predictor, action encoder,
+training objective and planner are the same as in LeWM.
 
-**Abstract:** Joint Embedding Predictive Architectures (JEPAs) offer a compelling framework for learning world models in compact latent spaces, yet existing methods remain fragile, relying on complex multi-term losses, exponential moving averages, pretrained encoders, or auxiliary supervision to avoid representation collapse. In this work, we introduce LeWorldModel (LeWM), the first JEPA that trains stably end-to-end from raw pixels using only two loss terms: a next-embedding prediction loss and a regularizer enforcing Gaussian-distributed latent embeddings. This reduces tunable loss hyperparameters from six to one compared to the only existing end-to-end alternative. With ~15M parameters trainable on a single GPU in a few hours, LeWM plans up to 48× faster than foundation-model-based world models while remaining competitive across diverse 2D and 3D control tasks. Beyond control, we show that LeWM's latent space encodes meaningful physical structure through probing of physical quantities. Surprise evaluation confirms that the model reliably detects physically implausible events.
+## What this fork adds
 
-<p align="center">
-   <b>[ <a href="https://arxiv.org/pdf/2603.19312v1">Paper</a> | <a href="https://huggingface.co/collections/quentinll/lewm">Checkpoints &amp; Data</a> | <a href="https://le-wm.github.io/">Website</a> ]</b>
-</p>
+- **Multi-view encoders** (`src/multiview_encoder.py`, selected with `wm.encoder.type`):
+  - `cross_view` (default): VGGT-style alternating frame-wise and global
+    self-attention over all patch tokens of all views. The per-view camera tokens
+    are concatenated and projected to the latent.
+  - `cross_view_camera`: like `cross_view`, but the global stage only lets the `V`
+    camera tokens attend to each other; patch tokens never attend across views.
+  - `cls_bottleneck`: one (or `wm.encoder.num_cls_tokens`) shared CLS token(s)
+    gather information across views through a masked attention pattern.
+- **Multi-view OGBench Cube environment** (`src/multiview_env.py`): adds
+  configurable static and wrist-mounted cameras to the OGBench cube scene. Cameras
+  are defined in `config/data/ogb_cube.yaml`.
+- **Dataset generation** for that environment (`scripts/generate_dataset.py`).
+- **Probes and analysis**: linear probes of physical state on frozen latents
+  (`src/latent_probe.py`, logged during training), a frozen-encoder decoder for
+  reconstruction and held-out-view synthesis (`src/train_decoder.py`), and
+  rollout and attention analysis scripts (see [Scripts](#scripts)).
 
-<br>
+> [!WARNING]
+> `cross_view` and `cross_view_camera` have **identical state dicts**, so a
+> checkpoint loads under either type without an error. Always pass the
+> `wm.encoder.type` that a checkpoint was trained with.
 
-<p align="center">
-  <img src="assets/lewm.gif" width="80%">
-</p>
+## Installation
 
-If you find this code useful, please reference it in your paper:
+Requires Python 3.10, a CUDA GPU and [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone <this-repo-url> le-wm && cd le-wm
+uv venv --python=3.10
+source .venv/bin/activate
+uv pip install -e '.[test]'
 ```
+
+Rendering uses MuJoCo. On a headless machine, set `MUJOCO_GL=egl`.
+
+Optionally, log to [Weights & Biases](https://wandb.ai) by running `wandb login`
+and setting `wandb.config.entity` / `wandb.config.project` in `config/lewm.yaml`.
+To disable logging, pass `wandb.enabled=False`.
+
+## Data
+
+All data and checkpoints live under `$STABLEWM_HOME` (default
+`~/.stable_worldmodel`):
+
+```bash
+export STABLEWM_HOME=/path/to/storage
+```
+
+The default data config (`config/data/ogb_cube.yaml`) expects an HDF5 dataset at
+`$STABLEWM_HOME/datasets/ogbench/custom_multiview_expert.h5`, recorded with four
+cameras (`front`, `side_left`, `side_right`, `wrist`) at 224×224. Generate it with
+the expert policy, using the camera definitions from the same config:
+
+```bash
+# Optional: check what every camera sees before a long generation run
+python scripts/preview_cameras.py --config config/data/ogb_cube.yaml
+
+python scripts/generate_dataset.py \
+    --config config/data/ogb_cube.yaml \
+    --dataset_type expert \
+    --episodes 10000 \
+    --num_envs 8 \
+    --seed 0 \
+    --cache_dir "$STABLEWM_HOME/datasets/ogbench" \
+    --dataset_name custom_multiview_expert
+```
+
+The number of episodes is your choice: storage grows linearly with it. The
+dataset used for the original experiments was about 350 GB. Inspect a dataset
+with `scripts/visualize_dataset.py`.
+
+The original single-view LeWM datasets and checkpoints (PushT, Cube, TwoRoom,
+Reacher) are available from the upstream
+[Hugging Face collection](https://huggingface.co/collections/quentinll/lewm).
+
+## Training
+
+There is one Hydra entry point, `main.py`. The config lives in `config/lewm.yaml`;
+override any key on the command line.
+
+```bash
+# multi-view world model (4 views, cross-view encoder)
+python main.py +task=train run_name=cv wm.encoder.type=cross_view
+
+# camera-token-only cross-view attention
+python main.py +task=train run_name=cvc wm.encoder.type=cross_view_camera
+
+# shared CLS bottleneck
+python main.py +task=train run_name=clsbn wm.encoder.type=cls_bottleneck
+
+# single-view baseline: front camera only
+python main.py +task=train run_name=baseline wm.encoder.type=cls_bottleneck \
+    data.dataset.keys_to_merge.pixels=pixels.front_pixels \
+    '~data.cameras.side_right_pixels' '~data.cameras.side_left_pixels' '~data.cameras.wrist_pixels'
+```
+
+`wm.num_views` is inferred from the dataset. Checkpoints are written to
+`$STABLEWM_HOME/checkpoints/<run_name>/`. Useful knobs:
+
+- `num_workers` (default 48): training is dataloader-bound, so set it near your
+  CPU core count, e.g. `num_workers=8` on a workstation.
+- `loader.batch_size` (default 32, about 14 GB of GPU memory).
+- `trainer.max_epochs`, `optimizer.lr`, `loss.sigreg.weight`.
+
+`scripts/mem_probe.py` estimates peak GPU memory per batch size before a long run.
+
+## Planning evaluation
+
+Evaluation runs CEM-based MPC in the multi-view cube environment and reports
+success rate. `data.policy` must be set to something other than `random`;
+otherwise the planner is skipped and actions are random, which gives a useful
+floor. The checkpoint is always loaded from
+`$STABLEWM_HOME/checkpoints/<run_name>/lewm_weights.ckpt`. The value of
+`data.policy` only names the output folder.
+
+```bash
+python main.py +task=eval run_name=cvc wm.encoder.type=cross_view_camera \
+    data.policy=lewm_weights eval.num_eval=100
+```
+
+Evaluate the single-view baseline with the same front-camera overrides as in
+training. `scripts/run_comparison_evals.sh` evaluates several runs on exactly
+the same task sample, so their rollout videos line up episode by episode.
+
+`scripts/eval_task_diagnostics.py` measures how many evaluation episodes are
+already solved at `t=0`. With the default `eval.goal_offset_steps=25`, this is a
+large share, so compare success rates against the random-policy floor.
+
+## Decoder probe
+
+A light decoder is trained on top of a **frozen** pretrained encoder, either to
+reconstruct a seen view or to synthesise a held-out one. The held-out view
+measures how much scene geometry survives in the latent.
+
+```bash
+# reconstruct the front view from the 4-view latent
+python main.py +task=train_decoder run_name=cvc_dec +pretrained_run_name=cvc \
+    wm.encoder.type=cross_view_camera
+
+# novel-view synthesis: dataset with an extra, never-seen camera (index 4)
+python main.py +task=train_decoder run_name=cvc_novel +pretrained_run_name=cvc \
+    wm.encoder.type=cross_view_camera data=ogb_cube_novel_view decoder.target_view=4
+```
+
+The novel-view dataset (`multiview_novel_view`) is generated like the main one,
+with `--config config/data/ogb_cube_novel_view.yaml --dataset_name multiview_novel_view`.
+
+## Scripts
+
+| Script | Purpose |
+|---|---|
+| `generate_dataset.py` | Record a multi-view dataset with an expert, noisy or play policy |
+| `generate_branching_dataset.py` | Short episodes that all branch from one shared initial state |
+| `preview_cameras.py` | Render one frame from every configured camera |
+| `visualize_dataset.py` | Render episodes of an `.h5` dataset to MP4, one tile per camera |
+| `mem_probe.py` | Estimate GPU memory vs. batch size for the training step |
+| `run_comparison_evals.sh` | Task-aligned evaluation of several checkpoints |
+| `eval_task_diagnostics.py` | Count evaluation episodes that are trivially solved at `t=0` |
+| `make_comparison_video.py` | Stitch per-model rollouts into one side-by-side video |
+| `make_decoder_comparison_video.py` | Side-by-side novel-view decoder video |
+| `probe_imagination.py` / `plot_probe_imagination.py` | Linear-probe accuracy vs. imagination (rollout) horizon |
+| `latent_error_accumulation.py` / `plot_latent_error_accumulation.py` | Relative latent rollout error vs. horizon |
+| `encoder_attention_maps.py` | Camera-token → patch attention maps of the cross-view encoders |
+
+Each script documents its arguments in its docstring and with `--help`. Figures
+and CSVs are written to `figures/` by default.
+
+## Repository layout
+
+```
+main.py              Hydra entry point (train | train_decoder | eval)
+config/              lewm.yaml (model, training, eval), data/, solver/, launcher/
+src/jepa.py          JEPA world model: encode, predict, rollout
+src/module.py        Encoder wrapper, predictor, action embedder, SIGReg, decoder
+src/multiview_encoder.py   cross_view / cross_view_camera / cls_bottleneck ViTs
+src/multiview_env.py       multi-camera OGBench cube environment
+src/train.py         world-model training (PyTorch Lightning + stable-pretraining)
+src/train_decoder.py frozen-encoder decoder probe
+src/eval.py          CEM-MPC planning evaluation
+src/latent_probe.py  linear probes of physical state
+scripts/             data generation, analysis and visualisation
+tests/               unit tests (pytest tests)
+```
+
+## Tests
+
+```bash
+pytest tests
+```
+
+## Citation
+
+This code builds on LeWorldModel. If you use it, please cite the original paper:
+
+```bibtex
 @article{maes_lelidec2026lewm,
   title={LeWorldModel: Stable End-to-End Joint-Embedding Predictive Architecture from Pixels},
   author={Maes, Lucas and Le Lidec, Quentin and Scieur, Damien and LeCun, Yann and Balestriero, Randall},
-  journal={arXiv preprint},
+  journal={arXiv preprint arXiv:2603.19312},
   year={2026}
 }
 ```
 
-## Using the code
-This codebase builds on [stable-worldmodel](https://github.com/galilai-group/stable-worldmodel) for environment management, planning, and evaluation, and [stable-pretraining](https://github.com/galilai-group/stable-pretraining) for training. Together they reduce this repository to its core contribution: the model architecture and training objective.
+The cross-view encoder follows VGGT
+([Wang et al., CVPR 2025](https://arxiv.org/abs/2503.11651)). The codebase uses
+[stable-worldmodel](https://github.com/galilai-group/stable-worldmodel) and
+[stable-pretraining](https://github.com/galilai-group/stable-pretraining).
 
-**Installation:**
-```bash
-uv venv --python=3.10
-source .venv/bin/activate
-uv pip install stable-worldmodel[train,env]
-```
+## License
 
-## Data
-
-Datasets use the HDF5 format for fast loading. Download the data from [HuggingFace](https://huggingface.co/collections/quentinll/lewm) and decompress with:
-
-```bash
-tar --zstd -xvf archive.tar.zst
-```
-
-Place the extracted `.h5` files under `$STABLEWM_HOME` (defaults to `~/.stable-wm/`). You can override this path:
-```bash
-export STABLEWM_HOME=/path/to/your/storage
-```
-
-Dataset names are specified without the `.h5` extension. For example, `config/train/data/pusht.yaml` references `pusht_expert_train`, which resolves to `$STABLEWM_HOME/pusht_expert_train.h5`.
-
-## Training
-
-`jepa.py` contains the PyTorch implementation of LeWM. Training is configured via [Hydra](https://hydra.cc/) config files under `config/train/`.
-
-Before training, set your WandB `entity` and `project` in `config/train/lewm.yaml`:
-```yaml
-wandb:
-  config:
-    entity: your_entity
-    project: your_project
-```
-
-To launch training:
-```bash
-python train.py data=pusht
-```
-
-Checkpoints are saved to `$STABLEWM_HOME` upon completion.
-
-For baseline scripts, see the stable-worldmodel [scripts](https://github.com/galilai-group/stable-worldmodel/tree/main/scripts/train) folder.
-
-## Planning
-
-Evaluation configs live under `config/eval/`. Set the `policy` field to the checkpoint path **relative to `$STABLEWM_HOME`**, without the `_object.ckpt` suffix:
-
-```bash
-# ✓ correct
-python eval.py --config-name=pusht.yaml policy=pusht/lewm
-
-# ✗ incorrect
-python eval.py --config-name=pusht.yaml policy=pusht/lewm_object.ckpt
-```
-
-## Pretrained Checkpoints
-
-Pretrained LeWM checkpoints for each environment are mirrored on the Hugging Face
-Hub (model repos), alongside the datasets (dataset repos) in the same collection:
-
-- [`quentinll/lewm-pusht`](https://huggingface.co/quentinll/lewm-pusht)
-- [`quentinll/lewm-cube`](https://huggingface.co/quentinll/lewm-cube)
-- [`quentinll/lewm-tworooms`](https://huggingface.co/quentinll/lewm-tworooms)
-- [`quentinll/lewm-reacher`](https://huggingface.co/quentinll/lewm-reacher)
-
-The full baseline checkpoint suite (PLDM, LeJEPA, IVL, IQL, GCBC, DINO-WM, DINO-WM-noprop)
-is available on [Google Drive](https://drive.google.com/drive/folders/1r31os0d4-rR0mdHc7OlY_e5nh3XT4r4e):
-
-<div align="center">
-
-| Method | two-room | pusht | cube | reacher |
-|:---:|:---:|:---:|:---:|:---:|
-| pldm | ✓ | ✓ | ✓ | ✓ |
-| lejepa | ✓ | ✓ | ✓ | ✓ |
-| ivl | ✓ | ✓ | ✓ | — |
-| iql | ✓ | ✓ | ✓ | — |
-| gcbc | ✓ | ✓ | ✓ | — |
-| dinowm | ✓ | ✓ | — | — |
-| dinowm_noprop | ✓ | ✓ | ✓ | ✓ |
-
-</div>
-
-## Loading a checkpoint
-
-### From the Drive archive
-
-Each tar archive contains two files per checkpoint:
-- `<name>_object.ckpt` — a serialized Python object for convenient loading; this is what `eval.py` and the `stable_worldmodel` API use
-- `<name>_weight.ckpt` — a weights-only checkpoint (`state_dict`) for cases where you want to load weights into your own model instance
-
-Place the extracted files under `$STABLEWM_HOME/` and load via:
-
-```python
-import stable_worldmodel as swm
-
-# Load the cost model (for MPC)
-cost = swm.policy.AutoCostModel('pusht/lewm')
-```
-
-`AutoCostModel` accepts:
-- `run_name` — checkpoint path **relative to `$STABLEWM_HOME`**, without the `_object.ckpt` suffix
-- `cache_dir` — optional override for the checkpoint root (defaults to `$STABLEWM_HOME`)
-
-The returned module is in `eval` mode with its PyTorch weights accessible via `.state_dict()`.
-
-### From the Hugging Face mirror
-
-The HF model repos ship the LeWM checkpoint as a `weights.pt` (state dict) plus a
-`config.json` describing the model. Convert once to produce the `_object.ckpt`
-that `eval.py` expects:
-
-```bash
-# download weights.pt + config.json
-hf download quentinll/lewm-pusht --local-dir $STABLEWM_HOME/hf_pusht
-
-# convert to object checkpoint under $STABLEWM_HOME/pusht/lewm_object.ckpt
-python - <<'PY'
-import json, torch, stable_pretraining as spt
-from pathlib import Path
-from jepa import JEPA
-from module import ARPredictor, Embedder, MLP
-import stable_worldmodel as swm
-
-src = Path(swm.data.utils.get_cache_dir(), "hf_pusht")
-out = Path(swm.data.utils.get_cache_dir(), "pusht", "lewm_object.ckpt")
-
-cfg = json.loads((src / "config.json").read_text())
-encoder = spt.backbone.utils.vit_hf(
-    cfg["encoder"]["size"],
-    patch_size=cfg["encoder"]["patch_size"],
-    image_size=cfg["encoder"]["image_size"],
-    pretrained=False, use_mask_token=False,
-)
-mlp = lambda k: MLP(input_dim=cfg[k]["input_dim"], output_dim=cfg[k]["output_dim"],
-                    hidden_dim=cfg[k]["hidden_dim"], norm_fn=torch.nn.BatchNorm1d)
-model = JEPA(
-    encoder=encoder,
-    predictor=ARPredictor(**cfg["predictor"]),
-    action_encoder=Embedder(**cfg["action_encoder"]),
-    projector=mlp("projector"),
-    pred_proj=mlp("pred_proj"),
-)
-sd = torch.load(src / "weights.pt", map_location="cpu", weights_only=False)
-model.load_state_dict(sd, strict=True)
-out.parent.mkdir(parents=True, exist_ok=True)
-torch.save(model, out)
-PY
-```
-
-After conversion, load via `swm.policy.AutoCostModel('pusht/lewm')` as usual.
-
-## Contact & Contributions
-Feel free to open [issues](https://github.com/lucas-maes/le-wm/issues)! For questions or collaborations, please contact `lucas.maes@mila.quebec`
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,13 @@
+# @package _global_
+# Local launcher configuration (no SLURM)
+
+defaults:
+  - override /hydra/launcher: basic
+
+wandb:
+  enabled: True
+  config:
+    project: le-wm
+    entity: null  # set to your wandb entity (null = your default)
+
+cache_dir: null # use stable-worldmodel default cache

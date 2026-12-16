@@ -1,0 +1,174 @@
+defaults:
+  - _self_
+  - launcher: local
+  - solver: cem
+  - data: ogb_cube
+
+run_name: ???
+task: ???
+
+#directory: checkpoints/${name}_${now:%Y-%m-%d_%H-%M-%S}
+resume: False
+
+# Training is dataloader-bound for this small ViT: set this close to the number
+# of available CPU cores (too few starves the GPU, too many thrashes).
+# Override for smaller machines, e.g. num_workers=8.
+num_workers: 48
+
+seed: 3072
+
+img_size: 224
+patch_size: 14
+encoder_scale: tiny
+dump_object: True
+device: cuda
+
+trainer:
+  max_epochs: 100
+  devices: auto
+  accelerator: gpu
+  precision: bf16-mixed
+  gradient_clip_val: 1.0
+  accumulate_grad_batches: 1  # >1 trades memory for a larger effective batch
+
+loader:
+  overfit: False
+  single_sample: False
+  overfit_rep: 1000
+  train_split: 0.9
+  val_split: 0.1
+  batch_size: 32  # ~13.6GB GPU memory; bs=64 needs ~29GB. Throughput
+                  # is dataloader-bound, so batch size is a memory knob, not speed.
+  num_workers: ${num_workers}
+  val_num_workers: 8  # val loader stays small: its persistent workers coexist
+                      # with train's, and shared-memory IPC scales with worker count
+  persistent_workers: True
+  prefetch_factor: 2  # high num_workers already hides IO latency; deep prefetch
+                      # just inflates the worker->main IPC buffer (shared mem)
+  pin_memory: True
+
+optimizer:
+  type: AdamW
+  lr: 5e-5
+  weight_decay: 1e-3
+
+wandb:
+  enabled: True
+  config:
+    entity: null  # set to your wandb entity (null = your default)
+    project: lewm
+    name: ${run_name}
+    # Stable run id tied to run_name so re-running the same run_name resumes the
+    # same wandb run and appends logs (paired with resume: allow). First launch
+    # creates it; later launches resume it.
+    id: ${run_name}
+    resume: allow
+    log_model: False
+
+wm:
+  type: lewm
+  history_size: 3
+  num_preds: 1
+  embed_dim: 192
+  num_views: 4
+
+  encoder:
+    type: cross_view        # cross_view | cls_bottleneck | cross_view_camera
+    hidden_projector_dim: 2048
+    num_layers: null
+    num_cls_tokens: 1       # used only by cls_bottleneck
+
+decoder:
+  num_layers: 4
+  num_heads: 6
+  # Which merged view indices the frozen encoder is fed, and which single view
+  # the decoder reconstructs. Indices refer to the order of
+  # `data.dataset.keys_to_merge.pixels`. `encoder_views` must match the view
+  # count the pretrained checkpoint was trained with, or its state dict will
+  # not load. The defaults reproduce plain reconstruction of a seen camera on
+  # the 4-view dataset; the novel-view probe uses the 5-camera dataset with
+  # `decoder.target_view=4` (see config/data/ogb_cube_novel_view.yaml).
+  encoder_views: [0, 1, 2, 3]
+  target_view: 0
+
+predictor:
+  depth: 6
+  heads: 16
+  mlp_dim: 2048
+  dim_head: 64
+  dropout: 0.1
+  emb_dropout: 0.0
+
+loss:
+  sigreg:
+    weight: 0.09
+    kwargs:
+      knots: 17
+      num_proj: 1024
+  decoder_weight: 1.0
+
+plan_config:
+  horizon: 5
+  receding_horizon: 5
+  action_block: ${data.dataset.frameskip}
+
+# Evaluation and Latent probe configuration
+eval:
+  # Total number of evaluation episodes. Independent of num_envs: episodes are
+  # run in ceil(num_eval / num_envs) sequential batches and pooled at the end,
+  # so raising this costs wall time, not VRAM.
+  num_eval: 50
+  # Parallel simulators per batch — this is the VRAM knob. Each env holds its
+  # own MuJoCo EGL render context plus a slice of the pixel history/observation
+  # buffers, so lower it until the eval fits the GPU.
+  num_envs: 10
+  # Videos are written for the first max_videos episodes only; later batches
+  # skip both the expert-frame loading and the pixel-observation buffer.
+  max_videos: 16
+  goal_offset_steps: 25
+  eval_budget: 50
+  img_size: 224
+  callables:
+    # -- set state
+    - method: set_state
+      args:
+        qpos:
+          value: qpos
+        qvel:
+          value: qvel
+    # -- set target pos
+    - method: set_target_pos
+      args:
+        cube_id:
+          value: 0
+          in_dataset: False
+        target_pos:
+          value: privileged_block_0_pos
+          use_goal: True
+        target_quat:
+          value: privileged_block_0_quat
+          use_goal: True
+
+  probe:
+    target_key: "observation"
+    targets:
+      joint_pos: "proprio/joint_pos"
+      joint_vel: "proprio/joint_vel"
+
+      effector_pos: "proprio/effector_pos"
+      effector_yaw: "proprio/effector_yaw"
+
+      gripper_opening: "proprio/gripper_opening"
+      gripper_contact: "proprio/gripper_contact"
+      gripper: "proprio/gripper"
+
+      cube_pos: "privileged/block_0_pos"
+      cube_quat: "privileged/block_0_quat"
+      cube_yaw: "privileged/block_0_yaw"
+
+    max_train_samples: 10000
+    max_val_samples: 1000
+    max_val_batches: 50      # long-horizon (imagination) probe: number of batches to collect
+
+output:
+  filename: evaluation_results.txt

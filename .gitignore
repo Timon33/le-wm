@@ -1,0 +1,24 @@
+.idea
+
+outputs/
+videos/
+results/
+figures/
+wandb/
+*.egg-info/
+# python / tooling
+__pycache__/
+*.pyc
+.venv/
+*.log
+
+# kept out of the repo (code only)
+*.ipynb
+report/
+*.pdf
+*.tex
+
+# written by training runs
+lightning_logs/
+environment.json
+requirements_frozen.txt

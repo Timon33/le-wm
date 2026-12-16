@@ -1,0 +1,81 @@
+defaults:
+  - _self_
+
+# Dataset variant for the novel-view decoding probe.
+#
+# Same scene and same four training cameras as `ogb_cube`, plus one extra
+# camera (`novel_pixels`) that no encoder has ever seen. The frozen JEPA
+# encoder is fed the four known views; the decoder is trained to synthesise the
+# held-out one, which turns "how much scene geometry survives in the 192-d
+# latent" into a measurable reconstruction error.
+
+dataset:
+  name: datasets/ogbench/multiview_novel_view
+  num_steps: ${eval:'${wm.num_preds} + ${wm.history_size}'}
+  frameskip: 5
+  keys_to_load:
+    - action
+    - observation
+  keys_to_cache:
+    - action
+    - observation
+  # Listed explicitly instead of by regex so the view axis has a fixed,
+  # documented order. The first four entries must keep the exact order the
+  # pretrained encoder saw (h5py yields keys alphabetically, which is what the
+  # regex form `pixels: pixels` resolved to on the 4-camera dataset) — the
+  # encoder's per-view embeddings are positional, so a reordering silently
+  # feeds each camera through the wrong embedding. The held-out camera goes
+  # last, at index 4, where `decoder.target_view` points.
+  keys_to_merge:
+    pixels:
+      - pixels.front_pixels
+      - pixels.side_left_pixels
+      - pixels.side_right_pixels
+      - pixels.wrist_pixels
+      - pixels.novel_pixels
+
+world:
+  env_name: swm/DynamicMultiviewCube-v0
+  num_envs: ${eval.num_envs}
+  max_episode_steps: 100 # make sure it's >= eval_budget
+  history_size: 1
+  frame_skip: 1
+  env_type: single
+  ob_type: states
+  multiview: True
+  width: 224
+  height: 224
+  visualize_info: False
+  terminate_at_goal: True
+
+cameras:
+  front_pixels:
+    type: static
+    pos: [1.053, -0.014, 0.639]
+    xyaxes: [0.000, 1.000, 0.000, -0.628, 0.001, 0.778]
+  side_right_pixels:
+    type: static
+    pos: [0.414, -0.753, 0.639]
+    xyaxes: [1.000, 0.000, 0.000, -0.001, 0.628, 0.778]
+  side_left_pixels:
+    type: static
+    pos: [0.414, 0.753, 0.639]
+    xyaxes: [-1.0, 0.0, 0.0, 0.0, -0.62, 0.78]
+  wrist_pixels:
+    type: wrist
+    pos: [0.12, 0.0, -0.02]
+    xyaxes: [0.0, 1.0, 0.0, 0.82, 0.0, 0.57]
+    fovy: 75
+
+  # Held-out view. Placed halfway (45 deg azimuth) between `front_pixels` and
+  # `side_right_pixels` on the same ~0.70 m ring around the scene centre
+  # (~[0.42, 0, 0.08]), but raised from 0.64 m to 0.95 m so it looks down on
+  # the table at ~51 deg instead of the ~39 deg of the training cameras. The
+  # axes are the look-at frame for that centre: x = normalize(z_world x z_cam),
+  # y = z_cam x x_cam.
+  novel_pixels:
+    type: static
+    pos: [0.915, -0.495, 0.950]
+    xyaxes: [0.707, 0.707, 0.000, -0.551, 0.551, 0.627]
+
+policy: random # ckpt name or random
